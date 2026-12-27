@@ -29,7 +29,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -67,60 +66,6 @@ private val WarmTint = Color(0xFFFFECD1)       // Soft peach/butter tint
 private val MintTint = Color(0xFFE8F8F2)       // Soft mint tint for selected items
 private val BorderColor = Color(0xFFF0E5D8)    // Subtle bento outline
 private val MutedText = Color(0xFF8A7A8F)      // Soft plum gray
-
-/**
- * Reusable, mathematically centered back button with a round background.
- * Kept for backward compatibility across the app (e.g. Camera and Recipe views).
- */
-@Composable
-fun CircularBackButton(
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val arrowColor = MaterialTheme.colorScheme.onSurface
-    Surface(
-        onClick = onClick,
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-        modifier = modifier.size(40.dp)
-    ) {
-        Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
-        ) {
-            Canvas(modifier = Modifier.size(16.dp)) {
-                val stroke = 2.2.dp.toPx()
-                val midY = size.height / 2f
-                val headX = size.width * 0.45f
-
-                // Central horizontal line
-                drawLine(
-                    color = arrowColor,
-                    start = Offset(0.5.dp.toPx(), midY),
-                    end = Offset(size.width - 0.5.dp.toPx(), midY),
-                    strokeWidth = stroke,
-                    cap = StrokeCap.Round
-                )
-                // Top diagonal wing
-                drawLine(
-                    color = arrowColor,
-                    start = Offset(0.5.dp.toPx(), midY),
-                    end = Offset(headX, midY - 6.dp.toPx()),
-                    strokeWidth = stroke,
-                    cap = StrokeCap.Round
-                )
-                // Bottom diagonal wing
-                drawLine(
-                    color = arrowColor,
-                    start = Offset(0.5.dp.toPx(), midY),
-                    end = Offset(headX, midY + 6.dp.toPx()),
-                    strokeWidth = stroke,
-                    cap = StrokeCap.Round
-                )
-            }
-        }
-    }
-}
 
 /**
  * Playful circular back button matching the warm theme.

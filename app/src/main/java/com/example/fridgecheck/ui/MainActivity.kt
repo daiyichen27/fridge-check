@@ -48,8 +48,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import android.graphics.Bitmap
@@ -57,12 +55,8 @@ import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Image
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -211,7 +205,7 @@ class MainActivity : ComponentActivity() {
                             }
 
                             // Query ingredients with a strict timeout and fallback
-                            val fullRecipes = withTimeoutOrNull(6000L) {
+                            val fullRecipes = withTimeoutOrNull(6000L.milliseconds) {
                                 try {
                                     val queryResults = coroutineScope {
                                         cleanIngredients.map { ingredient ->
