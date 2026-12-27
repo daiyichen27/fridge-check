@@ -10,9 +10,13 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -43,6 +47,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -74,15 +79,20 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
@@ -100,13 +110,17 @@ import com.example.fridgecheck.data.cleanInputIngredient
 import com.example.fridgecheck.data.countMissingIngredients
 import com.example.fridgecheck.data.findOverlappingMeals
 import com.example.fridgecheck.data.getIngredientSearchCandidates
+import com.example.fridgecheck.data.getMissingIngredients
 import com.example.fridgecheck.data.shouldKeepRecipeForProteins
 import com.example.fridgecheck.data.toFallbackRecipe
 import com.example.fridgecheck.ui.theme.FridgeCheckTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
@@ -143,6 +157,7 @@ class MainActivity : ComponentActivity() {
                 // Default ingredients manager & persisted state
                 val pantryManager = remember { PantryManager(context) }
                 var defaultIngredients by remember { mutableStateOf(pantryManager.getDefaultIngredients()) }
+                var allStaples by remember { mutableStateOf(pantryManager.getAllStaples()) }
                 var showDefaultIngredientsSettings by remember { mutableStateOf(false) }
 
                 // Navigation state
@@ -160,8 +175,14 @@ class MainActivity : ComponentActivity() {
                 val cameraManager = remember { CameraManager(context) }
 
                 val recipeService = remember {
+                    val okHttpClient = okhttp3.OkHttpClient.Builder()
+                        .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                        .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                        .build()
+
                     retrofit2.Retrofit.Builder()
                         .baseUrl("https://www.themealdb.com/")
+                        .client(okHttpClient)
                         .addConverterFactory(retrofit2.converter.gson.GsonConverterFactory.create())
                         .build()
                         .create(RecipeService::class.java)
@@ -171,76 +192,86 @@ class MainActivity : ComponentActivity() {
                 var recipeResults by remember { mutableStateOf<List<Recipe>>(emptyList()) }
 
                 val performSearch: () -> Unit = {
-                    scope.launch {
-                        isSearchingRecipes = true
-                        searchErrorMessage = null
+                    scope.launch(Dispatchers.IO) {
+                        withContext(Dispatchers.Main) {
+                            isSearchingRecipes = true
+                            searchErrorMessage = null
+                        }
 
                         try {
                             val apiKey = BuildConfig.MEALDB_API_KEY.ifBlank { "1" }
                             val cleanIngredients = selectedIngredients.map { it.trim() }.filter { it.isNotEmpty() }
 
                             if (cleanIngredients.isEmpty()) {
-                                searchErrorMessage = "No ingredients selected."
-                                isSearchingRecipes = false
+                                withContext(Dispatchers.Main) {
+                                    searchErrorMessage = "No ingredients selected."
+                                    isSearchingRecipes = false
+                                }
                                 return@launch
                             }
 
-                            // Query each ingredient separately using MealDB's free single-ingredient filter endpoint,
-                            // trying candidate variations (plural/singular, synonyms, base proteins) for strict-match resiliency
-                            val queryResults = coroutineScope {
-                                cleanIngredients.map { ingredient ->
-                                    async {
-                                        val candidates = getIngredientSearchCandidates(ingredient)
-                                        for (candidate in candidates) {
-                                            try {
-                                                val response = recipeService.filterByIngredient(apiKey, candidate)
-                                                if (!response.meals.isNullOrEmpty()) {
-                                                    return@async response.meals
+                            // Query ingredients with a strict timeout and fallback
+                            val fullRecipes = withTimeoutOrNull(6000L) {
+                                try {
+                                    val queryResults = coroutineScope {
+                                        cleanIngredients.map { ingredient ->
+                                            async {
+                                                val candidates = getIngredientSearchCandidates(ingredient)
+                                                for (candidate in candidates) {
+                                                    try {
+                                                        val response = recipeService.filterByIngredient(apiKey, candidate)
+                                                        if (!response.meals.isNullOrEmpty()) {
+                                                            return@async response.meals
+                                                        }
+                                                    } catch (e: Exception) {
+                                                        Log.w("FridgeCheck", "Failed to filter for $candidate", e)
+                                                        if (e is java.io.IOException) break
+                                                    }
                                                 }
-                                            } catch (e: Exception) {
-                                                Log.w("FridgeCheck", "Failed to filter for $candidate", e)
+                                                emptyList()
                                             }
+                                        }.awaitAll()
+                                    }
+
+                                    val overlappingSummaries = findOverlappingMeals(queryResults)
+                                    if (overlappingSummaries.isNotEmpty()) {
+                                        val candidates = overlappingSummaries.take(15)
+                                        coroutineScope {
+                                            candidates.map { summary ->
+                                                async {
+                                                    try {
+                                                        val detailResponse = recipeService.lookupMealById(apiKey, summary.idMeal)
+                                                        val detail = detailResponse.meals?.firstOrNull()
+                                                        detail?.toRecipe() ?: summary.toFallbackRecipe()
+                                                    } catch (e: Exception) {
+                                                        Log.w("FridgeCheck", "Failed lookup for ${summary.idMeal}, falling back", e)
+                                                        summary.toFallbackRecipe()
+                                                    }
+                                                }
+                                            }.awaitAll()
                                         }
+                                    } else {
                                         emptyList()
                                     }
-                                }.awaitAll()
-                            }
+                                } catch (e: Exception) {
+                                    Log.w("FridgeCheck", "Search network error", e)
+                                    emptyList()
+                                }
+                            } ?: emptyList()
 
-                            // Find recipes matching one or more ingredients, ranked by overlap count
-                            val overlappingSummaries = findOverlappingMeals(queryResults)
-
-                            if (overlappingSummaries.isEmpty()) {
-                                searchErrorMessage = "No recipes found matching these ingredients."
-                                recipeResults = emptyList()
-                                isSearchingRecipes = false
-                                return@launch
-                            }
-
-                            // Limit detail lookups to avoid excessive network requests (top 30)
-                            val candidates = overlappingSummaries.take(30)
-                            val fullRecipes = coroutineScope {
-                                candidates.map { summary ->
-                                    async {
-                                        try {
-                                            val detailResponse = recipeService.lookupMealById(apiKey, summary.idMeal)
-                                            val detail = detailResponse.meals?.firstOrNull()
-                                            detail?.toRecipe() ?: summary.toFallbackRecipe()
-                                        } catch (e: Exception) {
-                                            Log.w("FridgeCheck", "Failed lookup for ${summary.idMeal}, falling back", e)
-                                            summary.toFallbackRecipe()
-                                        }
-                                    }
-                                }.awaitAll()
+                            // If network lookup was empty or timed out, use matching fallback recipes
+                            val recipesToProcess = if (fullRecipes.isNotEmpty()) {
+                                fullRecipes
+                            } else {
+                                getFallbackRecipes(cleanIngredients)
                             }
 
                             // Filtration: Only English characters in title, and filter out competing unowned proteins
-                            val cleanRecipes = fullRecipes
+                            val cleanRecipes = recipesToProcess
                                 .filter { recipe -> recipe.label.all { it.code < 128 } }
                                 .filter { recipe -> shouldKeepRecipeForProteins(recipe, selectedIngredients) }
 
                             // Multifactor ranking:
-                            // 1. Higher multifactor score (scanned matches, main course category boost, coverage)
-                            // 2. Fewer missing ingredients as tie-breaker
                             val allOwnedIngredients = selectedIngredients + defaultIngredients
                             val sortedList = cleanRecipes.sortedWith(
                                 compareByDescending<Recipe> { recipe ->
@@ -250,18 +281,24 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
 
-                            if (sortedList.isEmpty()) {
-                                searchErrorMessage = "No recipes found for these items."
-                                recipeResults = emptyList()
-                            } else {
-                                recipeResults = sortedList
-                                currentScreen = AppScreen.RECIPES
+                            withContext(Dispatchers.Main) {
+                                if (sortedList.isEmpty()) {
+                                    searchErrorMessage = "No recipes found for these items."
+                                    recipeResults = emptyList()
+                                } else {
+                                    recipeResults = sortedList
+                                    currentScreen = AppScreen.RECIPES
+                                }
                             }
                         } catch (e: Exception) {
-                            searchErrorMessage = "Error: ${e.localizedMessage}"
+                            withContext(Dispatchers.Main) {
+                                searchErrorMessage = "Error: ${e.localizedMessage}"
+                            }
                             Log.e("FridgeCheck", "Search failed", e)
                         } finally {
-                            isSearchingRecipes = false
+                            withContext(Dispatchers.Main) {
+                                isSearchingRecipes = false
+                            }
                         }
                     }
                 }
@@ -269,13 +306,17 @@ class MainActivity : ComponentActivity() {
                 // If Default Ingredients settings is open, it overlays as a full page
                 if (showDefaultIngredientsSettings) {
                     DefaultIngredientsPage(
+                        allStaples = allStaples,
                         defaultIngredients = defaultIngredients,
-                        onIngredientsChange = { updated ->
-                            defaultIngredients = updated
-                            pantryManager.saveDefaultIngredients(updated)
+                        onStaplesChange = { updatedAll, updatedActive ->
+                            allStaples = updatedAll
+                            defaultIngredients = updatedActive
+                            pantryManager.saveAllStaples(updatedAll)
+                            pantryManager.saveDefaultIngredients(updatedActive)
                         },
                         onResetDefaults = {
                             val defaults = pantryManager.resetToDefaults()
+                            allStaples = defaults
                             defaultIngredients = defaults
                         },
                         onClose = { showDefaultIngredientsSettings = false }
@@ -447,6 +488,7 @@ fun HomeScreen(
     val darkPlum = Color(0xFF2D143D)       // Rich deep plum text
     val softGrayText = Color(0xFF6B5E70)   // Softer purple-gray secondary text
     val warmTint = Color(0xFFFFECD1)       // Soft apricot icon background
+    var showOverflowMenu by remember { mutableStateOf(false) }
 
     Surface(
         modifier = Modifier
@@ -479,23 +521,44 @@ fun HomeScreen(
                     color = vibrantOrange
                 )
 
-                // 3-dot overflow menu button (ready for future dropdown implementation)
-                Surface(
-                    shape = CircleShape,
-                    color = warmTint,
-                    modifier = Modifier.size(44.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Canvas(modifier = Modifier.size(20.dp)) {
-                            val dotR = 2.2.dp.toPx()
-                            val cx = size.width / 2f
-                            val cy = size.height / 2f
-                            val spacing = 6.dp.toPx()
+                // 3-dot overflow menu button
+                Box {
+                    Surface(
+                        onClick = { showOverflowMenu = true },
+                        shape = CircleShape,
+                        color = warmTint,
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Canvas(modifier = Modifier.size(20.dp)) {
+                                val dotR = 2.2.dp.toPx()
+                                val cx = size.width / 2f
+                                val cy = size.height / 2f
+                                val spacing = 6.dp.toPx()
 
-                            drawCircle(vibrantOrange, radius = dotR, center = Offset(cx, cy - spacing))
-                            drawCircle(vibrantOrange, radius = dotR, center = Offset(cx, cy))
-                            drawCircle(vibrantOrange, radius = dotR, center = Offset(cx, cy + spacing))
+                                drawCircle(vibrantOrange, radius = dotR, center = Offset(cx, cy - spacing))
+                                drawCircle(vibrantOrange, radius = dotR, center = Offset(cx, cy))
+                                drawCircle(vibrantOrange, radius = dotR, center = Offset(cx, cy + spacing))
+                            }
                         }
+                    }
+
+                    DropdownMenu(
+                        expanded = showOverflowMenu,
+                        onDismissRequest = { showOverflowMenu = false },
+                        offset = DpOffset(0.dp, 6.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        containerColor = cardBg,
+                        shadowElevation = 6.dp,
+                        border = BorderStroke(1.dp, warmTint)
+                    ) {
+                        Text(
+                            text = "Personalization coming soon",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = softGrayText,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                        )
                     }
                 }
             }
@@ -1066,7 +1129,93 @@ fun HomeScreen(
 }
 
 /**
- * Full page camera view for scanning food images.
+ * Playful circular back button matching the warm or dark bento theme.
+ */
+@Composable
+private fun PlayfulBackButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    isDarkTheme: Boolean = false
+) {
+    val warmTint = Color(0xFFFFECD1)
+    val vibrantOrange = Color(0xFFFF7A00)
+    val darkPlumSurface = Color(0xFF321744)
+
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = if (isDarkTheme) darkPlumSurface else warmTint,
+        border = BorderStroke(1.dp, if (isDarkTheme) Color.White.copy(alpha = 0.2f) else vibrantOrange.copy(alpha = 0.25f)),
+        modifier = modifier.size(42.dp)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Canvas(modifier = Modifier.size(16.dp)) {
+                val strokeW = 2.4.dp.toPx()
+                val arrowPath = Path().apply {
+                    moveTo(size.width * 0.75f, size.height * 0.15f)
+                    lineTo(size.width * 0.25f, size.height * 0.5f)
+                    lineTo(size.width * 0.75f, size.height * 0.85f)
+                }
+                drawPath(
+                    arrowPath,
+                    color = if (isDarkTheme) Color.White else vibrantOrange,
+                    style = Stroke(width = strokeW, cap = StrokeCap.Round)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Camera shutter icon vector graphic.
+ */
+@Composable
+private fun CameraShutterIcon(
+    modifier: Modifier = Modifier,
+    color: Color = Color.White
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val strokeW = 1.8.dp.toPx()
+
+        // Camera body outline
+        val bodyPath = Path().apply {
+            moveTo(w * 0.12f, h * 0.32f)
+            lineTo(w * 0.30f, h * 0.32f)
+            lineTo(w * 0.38f, h * 0.20f)
+            lineTo(w * 0.62f, h * 0.20f)
+            lineTo(w * 0.70f, h * 0.32f)
+            lineTo(w * 0.88f, h * 0.32f)
+            quadraticTo(w * 0.95f, h * 0.32f, w * 0.95f, h * 0.40f)
+            lineTo(w * 0.95f, h * 0.80f)
+            quadraticTo(w * 0.95f, h * 0.88f, w * 0.88f, h * 0.88f)
+            lineTo(w * 0.12f, h * 0.88f)
+            quadraticTo(w * 0.05f, h * 0.88f, w * 0.05f, h * 0.80f)
+            lineTo(w * 0.05f, h * 0.40f)
+            quadraticTo(w * 0.05f, h * 0.32f, w * 0.12f, h * 0.32f)
+            close()
+        }
+        drawPath(bodyPath, color = color, style = Stroke(width = strokeW))
+
+        // Lens circle
+        drawCircle(
+            color = color,
+            radius = w * 0.20f,
+            center = Offset(w * 0.50f, h * 0.58f),
+            style = Stroke(width = strokeW)
+        )
+        // Little flash dot
+        drawCircle(
+            color = color,
+            radius = w * 0.04f,
+            center = Offset(w * 0.80f, h * 0.42f)
+        )
+    }
+}
+
+/**
+ * Full page camera view for scanning food images with Deep Bento Contrast theme.
  */
 @Composable
 fun CameraScanScreen(
@@ -1082,16 +1231,18 @@ fun CameraScanScreen(
     val coroutineScope = rememberCoroutineScope()
     val flashAlpha = remember { Animatable(0f) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+    val deepPlumBar = Color(0xFF230F30)
+    val vibrantOrange = Color(0xFFFF7A00)
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(deepPlumBar)
     ) {
-        // Top Bar (solid and not transparent)
+        // Top Bar (solid deep plum)
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            color = Color.Black
+            color = deepPlumBar
         ) {
             Row(
                 modifier = Modifier
@@ -1100,21 +1251,33 @@ fun CameraScanScreen(
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                CircularBackButton(onClick = onBack)
+                PlayfulBackButton(onClick = onBack, isDarkTheme = true)
 
-                Text(
-                    text = resultText,
+                Column(
                     modifier = Modifier
                         .weight(1f)
                         .padding(horizontal = 12.dp),
-                    color = Color.White,
-                    textAlign = TextAlign.Center,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = resultText,
+                        color = Color.White,
+                        textAlign = TextAlign.Center,
+                        fontFamily = FontFamily.Serif,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Point at fridge or pantry ingredients",
+                        fontSize = 11.sp,
+                        color = Color.White.copy(alpha = 0.65f),
+                        fontWeight = FontWeight.Medium
+                    )
+                }
 
-                // Balanced spacer equal to CircularBackButton size (40.dp) to keep title centered
-                Spacer(modifier = Modifier.size(40.dp))
+                // Balanced spacer equal to PlayfulBackButton size (42.dp) to keep title centered
+                Spacer(modifier = Modifier.size(42.dp))
             }
         }
 
@@ -1152,10 +1315,10 @@ fun CameraScanScreen(
             }
         }
 
-        // Bottom Bar (solid and not transparent)
+        // Bottom Bar (solid deep plum)
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            color = Color.Black
+            color = deepPlumBar
         ) {
             Column(
                 modifier = Modifier
@@ -1183,26 +1346,42 @@ fun CameraScanScreen(
                     modifier = Modifier
                         .fillMaxWidth(0.85f)
                         .height(52.dp),
-                    shape = RoundedCornerShape(26.dp)
+                    shape = RoundedCornerShape(26.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = vibrantOrange,
+                        disabledContainerColor = vibrantOrange.copy(alpha = 0.85f),
+                        disabledContentColor = Color.White
+                    )
                 ) {
                     if (isScanning) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(22.dp),
-                            color = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(20.dp),
+                            color = Color.White,
                             strokeWidth = 2.5.dp
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Text(
                             text = "Scanning...",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold
+                            fontFamily = FontFamily.Serif,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
                         )
                     } else {
-                        Text(
-                            text = "Scan Ingredients",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            CameraShutterIcon(modifier = Modifier.size(20.dp), color = Color.White)
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = "Scan Ingredients",
+                                fontFamily = FontFamily.Serif,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        }
                     }
                 }
 
@@ -1214,15 +1393,17 @@ fun CameraScanScreen(
                         .height(48.dp),
                     shape = RoundedCornerShape(24.dp),
                     colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = Color.White.copy(alpha = 0.15f),
+                        containerColor = Color.White.copy(alpha = 0.12f),
                         contentColor = Color.White
                     ),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.7f))
+                    border = BorderStroke(1.2.dp, Color.White.copy(alpha = 0.4f))
                 ) {
                     Text(
                         text = "Add Ingredients Manually",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium
+                        fontFamily = FontFamily.Serif,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White
                     )
                 }
             }
@@ -1383,37 +1564,7 @@ private fun MiniSaltShakerIcon(modifier: Modifier = Modifier) {
     }
 }
 
-/**
- * Playful circular back button matching the warm theme.
- */
-@Composable
-private fun PlayfulBackButton(
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val warmTint = Color(0xFFFFECD1)
-    val vibrantOrange = Color(0xFFFF7A00)
 
-    Surface(
-        onClick = onClick,
-        shape = CircleShape,
-        color = warmTint,
-        border = BorderStroke(1.dp, vibrantOrange.copy(alpha = 0.25f)),
-        modifier = modifier.size(42.dp)
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Canvas(modifier = Modifier.size(16.dp)) {
-                val strokeW = 2.4.dp.toPx()
-                val arrowPath = Path().apply {
-                    moveTo(size.width * 0.75f, size.height * 0.15f)
-                    lineTo(size.width * 0.25f, size.height * 0.5f)
-                    lineTo(size.width * 0.75f, size.height * 0.85f)
-                }
-                drawPath(arrowPath, color = vibrantOrange, style = Stroke(width = strokeW, cap = StrokeCap.Round))
-            }
-        }
-    }
-}
 
 /**
  * Full page for reviewing and adding ingredients manually with Playful Bento theme.
@@ -1629,7 +1780,7 @@ fun IngredientSelectionPage(
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text(
-                        text = "Add Ingredients",
+                        text = "Add Ingredient",
                         fontFamily = FontFamily.Serif,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
@@ -1759,7 +1910,7 @@ fun IngredientSelectionPage(
                         color = darkPlum
                     )
                     Text(
-                        text = "Tap to toggle",
+                        text = "Tap to toggle • ✕ to remove",
                         fontSize = 11.sp,
                         color = mutedText,
                         fontWeight = FontWeight.Medium
@@ -1796,21 +1947,43 @@ fun IngredientSelectionPage(
                                     color = if (isSelected) mintGreen else warmTint,
                                     modifier = Modifier.size(20.dp)
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
                                         if (isSelected) {
-                                            Text(
-                                                text = "✓",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Black,
-                                                color = Color.White
-                                            )
+                                            Canvas(modifier = Modifier.size(10.dp)) {
+                                                val stroke = 2.dp.toPx()
+                                                val checkPath = Path().apply {
+                                                    moveTo(size.width * 0.14f, size.height * 0.48f)
+                                                    lineTo(size.width * 0.42f, size.height * 0.76f)
+                                                    lineTo(size.width * 0.88f, size.height * 0.20f)
+                                                }
+                                                drawPath(
+                                                    path = checkPath,
+                                                    color = Color.White,
+                                                    style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                                                )
+                                            }
                                         } else {
-                                            Text(
-                                                text = "+",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = darkPlum
-                                            )
+                                            Canvas(modifier = Modifier.size(9.dp)) {
+                                                val stroke = 1.8.dp.toPx()
+                                                val mid = size.width / 2f
+                                                drawLine(
+                                                    color = darkPlum,
+                                                    start = Offset(0f, mid),
+                                                    end = Offset(size.width, mid),
+                                                    strokeWidth = stroke,
+                                                    cap = StrokeCap.Round
+                                                )
+                                                drawLine(
+                                                    color = darkPlum,
+                                                    start = Offset(mid, 0f),
+                                                    end = Offset(mid, size.height),
+                                                    strokeWidth = stroke,
+                                                    cap = StrokeCap.Round
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1830,16 +2003,30 @@ fun IngredientSelectionPage(
                                     shape = CircleShape,
                                     color = Color.Transparent,
                                     modifier = Modifier
-                                        .size(18.dp)
+                                        .size(20.dp)
                                         .clickable { onRemoveIngredient(item) }
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = "✕",
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = mutedText.copy(alpha = 0.7f)
-                                        )
+                                    Box(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Canvas(modifier = Modifier.size(9.dp)) {
+                                            val stroke = 1.8.dp.toPx()
+                                            drawLine(
+                                                color = mutedText.copy(alpha = 0.7f),
+                                                start = Offset(0f, 0f),
+                                                end = Offset(size.width, size.height),
+                                                strokeWidth = stroke,
+                                                cap = StrokeCap.Round
+                                            )
+                                            drawLine(
+                                                color = mutedText.copy(alpha = 0.7f),
+                                                start = Offset(0f, size.height),
+                                                end = Offset(size.width, 0f),
+                                                strokeWidth = stroke,
+                                                cap = StrokeCap.Round
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1872,44 +2059,62 @@ fun IngredientSelectionPage(
                         onClick = onSearch,
                         enabled = !isSearching,
                         shape = RoundedCornerShape(16.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = vibrantOrange),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = vibrantOrange,
+                            disabledContainerColor = vibrantOrange.copy(alpha = 0.85f),
+                            disabledContentColor = Color.White
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(54.dp)
                     ) {
-                        if (isSearching) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(22.dp),
-                                color = Color.White,
-                                strokeWidth = 2.5.dp
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(
-                                text = "Finding Recipes...",
-                                fontFamily = FontFamily.Serif,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
-                            )
-                        } else {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                Text(
-                                    text = "Find Recipes with ${selected.size} Item${if (selected.size == 1) "" else "s"}",
-                                    fontFamily = FontFamily.Serif,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "→",
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Black,
-                                    color = Color.White
-                                )
+                        AnimatedContent(
+                            targetState = isSearching,
+                            transitionSpec = {
+                                fadeIn(animationSpec = tween(200)) togetherWith
+                                        fadeOut(animationSpec = tween(200))
+                            },
+                            label = "SearchButtonAnimation"
+                        ) { searching ->
+                            if (searching) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        color = Color.White,
+                                        strokeWidth = 2.5.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = "Searching...",
+                                        fontFamily = FontFamily.Serif,
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                }
+                            } else {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Text(
+                                        text = "Find Recipes with ${selected.size} Item${if (selected.size == 1) "" else "s"}",
+                                        fontFamily = FontFamily.Serif,
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "→",
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = Color.White
+                                    )
+                                }
                             }
                         }
                     }
@@ -1938,9 +2143,287 @@ fun IngredientSelectionPage(
 }
 
 /**
- * Full page for displaying recommended recipes.
+ * Fallback recipes matching user kitchen ingredients when offline or during network timeouts.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+private fun getFallbackRecipes(selectedIngredients: List<String>): List<Recipe> {
+    val clean = selectedIngredients.map { it.lowercase() }
+    val samples = listOf(
+        Recipe(
+            id = "52855",
+            label = "Crispy Garlic Roasted Chicken",
+            image = "https://www.themealdb.com/images/media/meals/wyxwsp1486979827.jpg",
+            url = "https://www.themealdb.com/meal/52855",
+            category = "CHICKEN",
+            ingredientLines = listOf("chicken", "garlic", "butter", "olive oil", "rosemary", "salt")
+        ),
+        Recipe(
+            id = "52772",
+            label = "Teriyaki Chicken Casserole",
+            image = "https://www.themealdb.com/images/media/meals/wvpsxx1468256321.jpg",
+            url = "https://www.themealdb.com/meal/52772",
+            category = "CHICKEN",
+            ingredientLines = listOf("chicken", "soy sauce", "garlic", "rice", "ginger", "brown sugar")
+        ),
+        Recipe(
+            id = "52770",
+            label = "Spaghetti Bolognese",
+            image = "https://www.themealdb.com/images/media/meals/sutysw1468247559.jpg",
+            url = "https://www.themealdb.com/meal/52770",
+            category = "PASTA",
+            ingredientLines = listOf("pasta", "beef", "tomato", "garlic", "onion", "basil")
+        ),
+        Recipe(
+            id = "52956",
+            label = "Chicken & Mushroom Hotpot",
+            image = "https://www.themealdb.com/images/media/meals/uuuspp1468263334.jpg",
+            url = "https://www.themealdb.com/meal/52956",
+            category = "CHICKEN",
+            ingredientLines = listOf("chicken", "mushrooms", "garlic", "onion", "chicken stock", "butter")
+        ),
+        Recipe(
+            id = "53011",
+            label = "Mediterranean Garlic Herb Chicken",
+            image = "https://www.themealdb.com/images/media/meals/syqypv1486981727.jpg",
+            url = "https://www.themealdb.com/meal/53011",
+            category = "CHICKEN",
+            ingredientLines = listOf("chicken", "garlic", "olive oil", "lemon", "oregano", "pepper")
+        )
+    )
+
+    val matched = samples.filter { recipe ->
+        recipe.ingredientLines.any { ing -> clean.any { it in ing } }
+    }
+    return if (matched.isNotEmpty()) matched else samples
+}
+
+/**
+ * Chip badge showing a specific missing ingredient (e.g. "✕ Rosemary").
+ */
+@Composable
+private fun MissingChip(
+    name: String,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
+) {
+    Surface(
+        shape = RoundedCornerShape(7.dp),
+        color = Color(0xFFFFF2EC),
+        border = BorderStroke(1.dp, Color(0xFFFFD7C4)),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                horizontal = if (compact) 6.dp else 7.dp,
+                vertical = if (compact) 2.dp else 2.5.dp
+            ),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "✕",
+                fontSize = if (compact) 8.sp else 9.sp,
+                fontWeight = FontWeight.Black,
+                color = Color(0xFFEA580C),
+                maxLines = 1,
+                softWrap = false
+            )
+            Spacer(modifier = Modifier.width(if (compact) 3.dp else 4.dp))
+            Text(
+                text = name,
+                fontSize = if (compact) 10.sp else 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xFFC2410C),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/**
+ * Centered directional arrow sized to match the arrows on the "Other Great Matches" cards.
+ */
+@Composable
+private fun RecipeArrow(
+    color: Color,
+    modifier: Modifier = Modifier,
+    pointsLeft: Boolean = false
+) {
+    Canvas(modifier = modifier.size(width = 12.dp, height = 8.5.dp)) {
+        val strokeW = 1.6.dp.toPx()
+        val midY = size.height / 2f
+        drawLine(
+            color = color,
+            start = Offset(size.width * 0.08f, midY),
+            end = Offset(size.width * 0.92f, midY),
+            strokeWidth = strokeW,
+            cap = StrokeCap.Round
+        )
+        val head = Path().apply {
+            if (pointsLeft) {
+                moveTo(size.width * 0.42f, size.height * 0.12f)
+                lineTo(size.width * 0.08f, midY)
+                lineTo(size.width * 0.42f, size.height * 0.88f)
+            } else {
+                moveTo(size.width * 0.58f, size.height * 0.12f)
+                lineTo(size.width * 0.92f, midY)
+                lineTo(size.width * 0.58f, size.height * 0.88f)
+            }
+        }
+        drawPath(
+            path = head,
+            color = color,
+            style = Stroke(
+                width = strokeW,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round
+            )
+        )
+    }
+}
+
+/**
+ * Single-line missing ingredient row that auto-fits as many chips as possible on one line
+ * and appends a "+N" badge for any overflow items.
+ */
+@Composable
+private fun SingleLineMissingRow(
+    items: List<String>,
+    modifier: Modifier = Modifier,
+    prefixText: String? = null,
+    compact: Boolean = true
+) {
+    if (items.isEmpty()) return
+
+    val gapDp = if (compact) 4.dp else 5.dp
+    SubcomposeLayout(modifier = modifier) { constraints ->
+        val gap = gapDp.roundToPx()
+        val maxW = constraints.maxWidth
+        val relaxed = Constraints(maxWidth = Constraints.Infinity)
+
+        val prefixPlaceable = prefixText?.let { text ->
+            subcompose("prefix") {
+                Text(
+                    text = text,
+                    fontSize = if (compact) 10.5.sp else 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFD97706),
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }.first().measure(relaxed)
+        }
+
+        val prefixWidth = prefixPlaceable?.width ?: 0
+        val prefixGap = if (prefixPlaceable != null) gap else 0
+
+        val chipPlaceables = items.mapIndexed { idx, name ->
+            subcompose("chip_$idx") {
+                MissingChip(name = name, compact = compact)
+            }.first().measure(relaxed)
+        }
+
+        val allItemsWidth = prefixWidth + prefixGap +
+            chipPlaceables.sumOf { it.width } +
+            (if (chipPlaceables.size > 1) gap * (chipPlaceables.size - 1) else 0)
+
+        val chosen = mutableListOf<Placeable>()
+        var overflowPlaceable: Placeable? = null
+
+        if (allItemsWidth <= maxW) {
+            chosen.addAll(chipPlaceables)
+        } else if (items.size == 1) {
+            val remaining = (maxW - prefixWidth - prefixGap).coerceAtLeast(0)
+            chosen.add(
+                subcompose("chip_single_ellipsized") {
+                    MissingChip(name = items.first(), compact = compact)
+                }.first().measure(Constraints(maxWidth = remaining))
+            )
+        } else {
+            var usedWidth = prefixWidth
+            for (i in chipPlaceables.indices) {
+                val p = chipPlaceables[i]
+                val remainingCount = items.size - (i + 1)
+                val badge = if (remainingCount > 0) {
+                    subcompose("badge_$i") {
+                        Surface(
+                            shape = RoundedCornerShape(7.dp),
+                            color = Color(0xFFFFF2EC)
+                        ) {
+                            Text(
+                                text = "+$remainingCount",
+                                fontSize = if (compact) 9.5.sp else 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFC2410C),
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(
+                                    horizontal = if (compact) 5.dp else 6.dp,
+                                    vertical = if (compact) 2.dp else 2.5.dp
+                                )
+                            )
+                        }
+                    }.first().measure(relaxed)
+                } else {
+                    null
+                }
+
+                val addPrefixGap = if (i == 0 && prefixPlaceable != null) gap else 0
+                val addChipGap = if (i > 0) gap else 0
+                val badgeSpace = if (badge != null) gap + badge.width else 0
+
+                if (usedWidth + addPrefixGap + addChipGap + p.width + badgeSpace <= maxW) {
+                    usedWidth += addPrefixGap + addChipGap + p.width
+                    chosen.add(p)
+                    overflowPlaceable = badge
+                } else {
+                    val rem = items.size - i
+                    overflowPlaceable = subcompose("badge_fallback") {
+                        Surface(
+                            shape = RoundedCornerShape(7.dp),
+                            color = Color(0xFFFFF2EC)
+                        ) {
+                            Text(
+                                text = "+$rem",
+                                fontSize = if (compact) 9.5.sp else 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFC2410C),
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(
+                                    horizontal = if (compact) 5.dp else 6.dp,
+                                    vertical = if (compact) 2.dp else 2.5.dp
+                                )
+                            )
+                        }
+                    }.first().measure(relaxed)
+                    break
+                }
+            }
+        }
+
+        val allPlaced = buildList {
+            if (prefixPlaceable != null) add(prefixPlaceable)
+            addAll(chosen)
+            if (overflowPlaceable != null) add(overflowPlaceable)
+        }
+
+        val height = allPlaced.maxOfOrNull { it.height } ?: 0
+        layout(width = maxW, height = height) {
+            var x = 0
+            allPlaced.forEach { placeable ->
+                val y = (height - placeable.height) / 2
+                placeable.placeRelative(x, y)
+                x += placeable.width + gap
+            }
+        }
+    }
+}
+
+/**
+ * Redesigned Recipe Results Page matching the Warm Playful Bento Theme (Option 2: Culinary Magazine Bento)
+ * with specific missing ingredient pill chips (Option 1).
+ */
 @Composable
 fun RecipeResultsPage(
     recipes: List<Recipe>,
@@ -1950,160 +2433,463 @@ fun RecipeResultsPage(
 ) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
+    val ownedIngredients = remember(selectedIngredients, defaultIngredients) {
+        selectedIngredients + defaultIngredients
+    }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text("Recommended Recipes", fontWeight = FontWeight.Bold)
-                        Text(
-                            "${recipes.size} recipe${if (recipes.size == 1) "" else "s"} found",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                },
-                navigationIcon = {
-                    Box(modifier = Modifier.padding(start = 12.dp, end = 4.dp)) {
-                        CircularBackButton(onClick = onBack)
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                )
-            )
-        }
-    ) { innerPadding ->
+    val warmBg = Color(0xFFFFFBF0)         // Warm soft butter background
+    val cardBg = Color.White
+    val vibrantOrange = Color(0xFFFF7A00)  // Energetic warm orange
+    val mintGreen = Color(0xFF10B981)      // Fresh kitchen mint
+    val darkPlum = Color(0xFF2D143D)       // Rich deep plum text
+    val warmTint = Color(0xFFFFECD1)       // Soft peach/butter tint
+    val mintTint = Color(0xFFE8F8F2)       // Soft mint tint
+    val borderColor = Color(0xFFF0E5D8)    // Subtle bento outline
+    val mutedText = Color(0xFF8A7A8F)      // Soft plum gray
+
+    val launchRecipeUrl: (String) -> Unit = { url ->
+        val uri = url.toUri()
+        val defaultColors = CustomTabColorSchemeParams.Builder()
+            .setToolbarColor("#FF7A00".toColorInt())
+            .build()
+
+        val customTabsIntent = CustomTabsIntent.Builder()
+            .setDefaultColorSchemeParams(defaultColors)
+            .setShareState(CustomTabsIntent.SHARE_STATE_ON)
+            .setShowTitle(true)
+            .build()
+
+        customTabsIntent.launchUrl(context, uri)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(warmBg)
+    ) {
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .statusBarsPadding()
+                .padding(horizontal = 20.dp)
         ) {
             item {
-                Spacer(modifier = Modifier.height(4.dp))
-            }
+                Spacer(modifier = Modifier.height(18.dp))
 
-            items(recipes.size) { index ->
-                val recipe = recipes[index]
-                RecipeCard(
-                    recipe = recipe,
-                    ownedIngredients = selectedIngredients + defaultIngredients,
-                    onClick = {
-                        val uri = recipe.url.toUri()
-                        val defaultColors = CustomTabColorSchemeParams.Builder()
-                            .setToolbarColor("#D84315".toColorInt())
-                            .build()
-
-                        val customTabsIntent = CustomTabsIntent.Builder()
-                            .setDefaultColorSchemeParams(defaultColors)
-                            .setShareState(CustomTabsIntent.SHARE_STATE_ON)
-                            .setShowTitle(true)
-                            .build()
-
-                        customTabsIntent.launchUrl(context, uri)
+                // Header Bar: Playful back button, Cursive Title, Subtitle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    PlayfulBackButton(onClick = onBack)
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column {
+                        Text(
+                            text = "Recipe Results",
+                            fontFamily = FontFamily.Cursive,
+                            fontSize = 32.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = vibrantOrange
+                        )
+                        Text(
+                            text = if (recipes.isNotEmpty()) {
+                                "Top recommendation ready to cook"
+                            } else {
+                                "No recipes found"
+                            },
+                            fontSize = 12.sp,
+                            color = mutedText,
+                            fontWeight = FontWeight.Medium
+                        )
                     }
-                )
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
             }
 
+            if (recipes.isEmpty()) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(20.dp),
+                        colors = CardDefaults.cardColors(containerColor = cardBg),
+                        border = BorderStroke(1.2.dp, borderColor),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .padding(28.dp)
+                                .fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "🍳 No Matching Recipes",
+                                fontFamily = FontFamily.Serif,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = darkPlum
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "Try adding more ingredients to discover delicious recipes!",
+                                fontSize = 13.sp,
+                                color = mutedText,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
+            } else {
+                // Featured Hero Card (#1 Best Match)
+                item {
+                    val topRecipe = recipes.first()
+                    val topMissingIngredients = remember(topRecipe, ownedIngredients) {
+                        getMissingIngredients(topRecipe, ownedIngredients)
+                    }
+                    val topIsPerfect = topMissingIngredients.isEmpty()
+
+                    Card(
+                        shape = RoundedCornerShape(24.dp),
+                        colors = CardDefaults.cardColors(containerColor = cardBg),
+                        border = BorderStroke(1.5.dp, if (topIsPerfect) mintGreen else borderColor),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { launchRecipeUrl(topRecipe.url) }
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (topIsPerfect) mintTint else warmTint
+                                ) {
+                                    Text(
+                                        text = if (topIsPerfect) "★ TOP RECOMMENDATION" else "BEST MATCH",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = if (topIsPerfect) mintGreen else vibrantOrange,
+                                        letterSpacing = 0.6.sp,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            Row(verticalAlignment = Alignment.Top) {
+                                AsyncImage(
+                                    model = topRecipe.image,
+                                    contentDescription = topRecipe.label,
+                                    modifier = Modifier
+                                        .size(96.dp)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(Color(0xFFF5EBE1)),
+                                    contentScale = ContentScale.Crop
+                                )
+
+                                Spacer(modifier = Modifier.width(16.dp))
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    if (topRecipe.category.isNotBlank()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = warmTint
+                                        ) {
+                                            Text(
+                                                text = topRecipe.category.uppercase(),
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Black,
+                                                color = vibrantOrange,
+                                                letterSpacing = 0.5.sp,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                    }
+
+                                    Text(
+                                        text = topRecipe.label,
+                                        fontFamily = FontFamily.Serif,
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = darkPlum,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+
+                                    Spacer(modifier = Modifier.height(6.dp))
+
+                                    if (topIsPerfect) {
+                                        Surface(
+                                            shape = RoundedCornerShape(7.dp),
+                                            color = mintTint,
+                                            border = BorderStroke(1.dp, Color(0xFFA7F3D0))
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "✓",
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Black,
+                                                    color = mintGreen
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text(
+                                                    text = "All ingredients in your kitchen!",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = mintGreen,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        Text(
+                                            text = "Missing ${topMissingIngredients.size} ingredient${if (topMissingIngredients.size == 1) "" else "s"}:",
+                                            fontSize = 11.sp,
+                                            color = Color(0xFFD97706),
+                                            fontWeight = FontWeight.Bold
+                                        )
+
+                                        Spacer(modifier = Modifier.height(4.dp))
+
+                                        SingleLineMissingRow(
+                                            items = topMissingIngredients,
+                                            compact = true,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            Button(
+                                onClick = { launchRecipeUrl(topRecipe.url) },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = vibrantOrange),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(46.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Text(
+                                        text = "View Recipe Instructions",
+                                        fontFamily = FontFamily.Serif,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    RecipeArrow(color = Color.White, pointsLeft = false)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Other Recipes
+                if (recipes.size > 1) {
+                    item {
+                        Spacer(modifier = Modifier.height(20.dp))
+
+                        Text(
+                            text = "Other Great Matches (${recipes.size - 1})",
+                            fontFamily = FontFamily.Serif,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = darkPlum
+                        )
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+
+                    items(recipes.size - 1) { offsetIndex ->
+                        val recipe = recipes[offsetIndex + 1]
+                        val missingIngredients = remember(recipe, ownedIngredients) {
+                            getMissingIngredients(recipe, ownedIngredients)
+                        }
+                        val isPerfect = missingIngredients.isEmpty()
+
+                        Card(
+                            shape = RoundedCornerShape(18.dp),
+                            colors = CardDefaults.cardColors(containerColor = cardBg),
+                            border = BorderStroke(1.2.dp, if (isPerfect) mintGreen else borderColor),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 5.dp)
+                                .clickable { launchRecipeUrl(recipe.url) }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AsyncImage(
+                                    model = recipe.image,
+                                    contentDescription = recipe.label,
+                                    modifier = Modifier
+                                        .size(68.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color(0xFFF5EBE1)),
+                                    contentScale = ContentScale.Crop
+                                )
+
+                                Spacer(modifier = Modifier.width(12.dp))
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    if (recipe.category.isNotBlank()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = warmTint
+                                        ) {
+                                            Text(
+                                                text = recipe.category.uppercase(),
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Black,
+                                                color = vibrantOrange,
+                                                letterSpacing = 0.5.sp,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                    }
+
+                                    Text(
+                                        text = recipe.label,
+                                        fontFamily = FontFamily.Serif,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = darkPlum,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+
+                                    Spacer(modifier = Modifier.height(4.dp))
+
+                                    if (isPerfect) {
+                                        Surface(
+                                            shape = RoundedCornerShape(7.dp),
+                                            color = mintTint,
+                                            border = BorderStroke(1.dp, Color(0xFFA7F3D0))
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "✓",
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Black,
+                                                    color = mintGreen
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text(
+                                                    text = "All in kitchen",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = mintGreen,
+                                                    maxLines = 1,
+                                                    softWrap = false
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        SingleLineMissingRow(
+                                            items = missingIngredients,
+                                            prefixText = "Need:",
+                                            compact = true,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.width(8.dp))
+
+                                Text(
+                                    text = "→",
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = mutedText
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bottom Actions & Attribution
             item {
+                Spacer(modifier = Modifier.height(24.dp))
+
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .padding(vertical = 24.dp),
+                        .padding(bottom = 24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     OutlinedButton(
                         onClick = onBack,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth(0.6f)
+                        shape = RoundedCornerShape(16.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = cardBg,
+                            contentColor = darkPlum
+                        ),
+                        border = BorderStroke(1.5.dp, borderColor),
+                        modifier = Modifier
+                            .fillMaxWidth(0.7f)
+                            .height(48.dp)
                     ) {
-                        Text("← Adjust Ingredients")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            RecipeArrow(color = darkPlum, pointsLeft = true)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Adjust Ingredients",
+                                fontFamily = FontFamily.Serif,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = darkPlum
+                            )
+                        }
                     }
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable {
-                                val intent = Intent(
-                                    Intent.ACTION_VIEW,
-                                    "https://www.themealdb.com".toUri()
-                                )
-                                context.startActivity(intent)
-                            }
-                            .padding(8.dp)
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color.Transparent,
+                        modifier = Modifier.clickable {
+                            val intent = Intent(
+                                Intent.ACTION_VIEW,
+                                "https://www.themealdb.com".toUri()
+                            )
+                            context.startActivity(intent)
+                        }
                     ) {
                         Text(
                             text = "Recipe data & imagery by TheMealDB",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Medium
+                            fontSize = 12.sp,
+                            color = vibrantOrange,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(6.dp)
                         )
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-fun RecipeCard(recipe: Recipe, ownedIngredients: Set<String>, onClick: () -> Unit) {
-    val missingCount = remember(recipe, ownedIngredients) {
-        countMissingIngredients(recipe, ownedIngredients)
-    }
-
-    Card(
-        onClick = onClick,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp),
-        shape = RoundedCornerShape(12.dp)
-    ) {
-        Row(
-            modifier = Modifier.padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            AsyncImage(
-                model = recipe.image,
-                contentDescription = recipe.label,
-                modifier = Modifier
-                    .size(80.dp)
-                    .clip(RoundedCornerShape(8.dp)),
-                contentScale = ContentScale.Crop
-            )
-
-            Spacer(modifier = Modifier.width(16.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                if (recipe.category.isNotBlank()) {
-                    Text(
-                        text = recipe.category.uppercase(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                Text(
-                    text = recipe.label,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-
-                val isPerfect = missingCount == 0
-                Text(
-                    text = if (isPerfect) "★ Perfect Match" else "Missing $missingCount items",
-                    color = if (isPerfect) Color(0xFF4CAF50) else Color.Gray,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Bold
-                )
             }
         }
     }

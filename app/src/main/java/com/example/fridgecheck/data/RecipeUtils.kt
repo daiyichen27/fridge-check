@@ -354,3 +354,135 @@ fun countMissingIngredients(recipe: Recipe, ownedIngredients: Set<String>): Int 
         !isOwned && !isTrivialOrGarnish(line)
     }
 }
+
+/**
+ * Strips measurements, units, preparation adjectives (chopped, diced, minced),
+ * parenthetical notes, and trailing clauses from an ingredient string to produce
+ * a clean, natural culinary ingredient display name for cards and chips.
+ *
+ * Examples:
+ * - "2 tblsp chopped onion" -> "Onion"
+ * - "1 tbsp Olive Oil" -> "Olive Oil"
+ * - "500g boneless skinless chicken breasts" -> "Chicken Breasts"
+ * - "1/2 cup shredded cheddar cheese" -> "Cheddar Cheese"
+ * - "garlic, minced" -> "Garlic"
+ * - "chopped fresh parsley" -> "Fresh Parsley"
+ * - "1 can black beans (drained)" -> "Black Beans"
+ */
+fun cleanIngredientDisplayName(raw: String): String {
+    if (raw.isBlank()) return ""
+
+    var text = raw.trim()
+
+    // 1. Strip parenthetical expressions like "(chopped)", "(optional)", "(drained)", "(canned)"
+    text = text.replace(Regex("\\(.*?\\)"), " ").trim()
+
+    // 2. Strip trailing clauses after comma (e.g. "Onion, finely chopped" -> "Onion", "Garlic, minced" -> "Garlic")
+    if (text.contains(",")) {
+        val parts = text.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.isNotEmpty()) {
+            val firstPart = parts[0]
+            if (firstPart.any { it.isLetter() }) {
+                text = firstPart
+            }
+        }
+    }
+
+    // 3. Iteratively strip leading quantities, fractions, units, and filler words
+    val leadingQuantityOrUnit = Regex(
+        "^([0-9¼½¾⅓⅔⅛⅜⅝⅞/.-]+\\s*|" +
+        "(tablespoons|tablespoon|tblsp|tbsp|tbs|tb|teaspoons|teaspoon|tsp|ts|" +
+        "cups|cup|c|pints|pint|pt|quarts|quart|qt|gallons|gallon|gal|" +
+        "liters|liter|litres|litre|l|milliliters|milliliter|ml|dl|" +
+        "kilograms|kilogram|kg|grams|gram|g|ounces|ounce|oz|pounds|pound|lbs|lb|" +
+        "cloves|clove|heads|head|bulbs|bulb|stalks|stalk|sticks|stick|slices|slice|" +
+        "cans|can|tins|tin|jars|jar|bottles|bottle|packages|package|packets|packet|packs|pack|bags|bag|boxes|box|" +
+        "bunches|bunch|sprigs|sprig|handfuls|handful|pinches|pinch|dashes|dash|drops|drop|pieces|piece|pcs|pc|" +
+        "a few|few|some|a|an|about|approx|approximately|around)\\s+)+",
+        RegexOption.IGNORE_CASE
+    )
+
+    var previous: String
+    do {
+        previous = text
+        text = text.replace(leadingQuantityOrUnit, "").trim()
+        text = text.replace(Regex("^(of|in)\\s+", RegexOption.IGNORE_CASE), "").trim()
+    } while (text != previous && text.isNotEmpty())
+
+    // 4. Strip leading culinary preparation descriptors (e.g. "chopped", "diced", "minced", "sliced", "boneless", "skinless")
+    val leadingPrepWords = Regex(
+        "^(finely chopped|coarsely chopped|roughly chopped|chopped|" +
+        "finely diced|diced|" +
+        "finely minced|minced|" +
+        "thinly sliced|thickly sliced|sliced|" +
+        "freshly grated|finely grated|grated|shredded|" +
+        "crushed|peeled|unpeeled|melted|softened|" +
+        "freshly ground|ground|" +
+        "cooked|uncooked|raw|canned|tinned|frozen|thawed|" +
+        "roasted|toasted|boiled|steamed|fried|baked|" +
+        "boneless skinless|boneless|skinless|" +
+        "warm|cold|hot|chilled|" +
+        "whisked|beaten|torn|crumbled|" +
+        "large|medium|small|big|extra large)\\s+",
+        RegexOption.IGNORE_CASE
+    )
+
+    do {
+        previous = text
+        text = text.replace(leadingPrepWords, "").trim()
+    } while (text != previous && text.isNotEmpty())
+
+    // 5. Strip trailing preparation words or filler (e.g. "Onion chopped" -> "Onion", "to taste", "for garnish")
+    val trailingPrepWords = Regex(
+        "\\s+(chopped|diced|minced|sliced|grated|shredded|crushed|peeled|melted|to taste|for garnish|for serving|optional|as needed)$",
+        RegexOption.IGNORE_CASE
+    )
+    text = text.replace(trailingPrepWords, "").trim()
+
+    // 6. Strip stray punctuation remnants at the edges
+    text = text.replace(Regex("^[^a-zA-Z0-9]+"), "").trim()
+    text = text.replace(Regex("[^a-zA-Z0-9)]+$"), "").trim()
+
+    // 7. If the cleaned string is empty or stripped down to a single character (e.g. "D"), fallback safely
+    if (text.length <= 1) {
+        text = raw.replace(Regex("\\(.*?\\)"), "")
+            .replace(Regex("^[0-9¼½¾⅓⅔/.-]+\\s*"), "")
+            .trim()
+    }
+
+    // 8. Title-case words nicely and normalize multiple spaces
+    val words = text.split(Regex("\\s+")).filter { it.isNotBlank() }
+    return if (words.isNotEmpty()) {
+        words.joinToString(" ") { word ->
+            if (word.all { it.isUpperCase() } && word.length > 1) {
+                word
+            } else {
+                word.lowercase().replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+            }
+        }
+    } else {
+        raw.trim()
+    }
+}
+
+/**
+ * Returns the list of essential ingredient names missing from the recipe given user owned ingredients.
+ * Uses pure ingredient names from TheMealDB when available to completely avoid measure pollution.
+ */
+fun getMissingIngredients(recipe: Recipe, ownedIngredients: Set<String>): List<String> {
+    val cleanOwned = ownedIngredients.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+    val candidates = if (recipe.ingredients.isNotEmpty()) recipe.ingredients else recipe.ingredientLines
+
+    return candidates.mapNotNull { rawLine ->
+        val lineLower = rawLine.lowercase()
+        val isOwned = cleanOwned.any { it in lineLower }
+
+        if (!isOwned && !isTrivialOrGarnish(rawLine)) {
+            val cleaned = cleanIngredientDisplayName(rawLine)
+            if (cleaned.isNotBlank()) cleaned else null
+        } else {
+            null
+        }
+    }.distinct()
+}
+

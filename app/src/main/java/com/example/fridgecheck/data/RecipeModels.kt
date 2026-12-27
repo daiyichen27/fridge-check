@@ -102,6 +102,16 @@ data class MealDetail(
         }
     }
 
+    fun toPureIngredients(): List<String> {
+        val ingredients = listOfNotNull(
+            strIngredient1, strIngredient2, strIngredient3, strIngredient4, strIngredient5,
+            strIngredient6, strIngredient7, strIngredient8, strIngredient9, strIngredient10,
+            strIngredient11, strIngredient12, strIngredient13, strIngredient14, strIngredient15,
+            strIngredient16, strIngredient17, strIngredient18, strIngredient19, strIngredient20
+        )
+        return ingredients.map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
     fun toRecipe(): Recipe {
         val recipeUrl = if (!strSource.isNullOrBlank() && strSource.startsWith("http")) {
             strSource
@@ -115,7 +125,8 @@ data class MealDetail(
             url = recipeUrl,
             source = "TheMealDB",
             category = strCategory.orEmpty(),
-            ingredientLines = toIngredientLines()
+            ingredientLines = toIngredientLines(),
+            ingredients = toPureIngredients()
         )
     }
 }
@@ -128,7 +139,8 @@ fun MealSummary.toFallbackRecipe(): Recipe {
         url = "https://www.themealdb.com/meal/$idMeal",
         source = "TheMealDB",
         category = "",
-        ingredientLines = emptyList()
+        ingredientLines = emptyList(),
+        ingredients = emptyList()
     )
 }
 
@@ -139,7 +151,8 @@ data class Recipe(
     val url: String,
     val source: String = "TheMealDB",
     val category: String = "",
-    val ingredientLines: List<String> = emptyList()
+    val ingredientLines: List<String> = emptyList(),
+    val ingredients: List<String> = emptyList()
 )
 
 interface RecipeService {

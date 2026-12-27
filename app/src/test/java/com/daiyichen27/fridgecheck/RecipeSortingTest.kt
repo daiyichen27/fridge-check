@@ -4,10 +4,12 @@ import com.example.fridgecheck.data.MealDetail
 import com.example.fridgecheck.data.MealSummary
 import com.example.fridgecheck.data.Recipe
 import com.example.fridgecheck.data.calculateRecipeScore
+import com.example.fridgecheck.data.cleanIngredientDisplayName
 import com.example.fridgecheck.data.cleanInputIngredient
 import com.example.fridgecheck.data.countMissingIngredients
 import com.example.fridgecheck.data.findOverlappingMeals
 import com.example.fridgecheck.data.getIngredientSearchCandidates
+import com.example.fridgecheck.data.getMissingIngredients
 import com.example.fridgecheck.data.isTrivialOrGarnish
 import com.example.fridgecheck.data.shouldKeepRecipeForProteins
 import org.junit.Assert.assertEquals
@@ -401,5 +403,77 @@ class RecipeSortingTest {
         val groundBeefCandidates = getIngredientSearchCandidates("ground beef")
         assertTrue(groundBeefCandidates.contains("minced_beef"))
         assertTrue(groundBeefCandidates.contains("beef"))
+    }
+
+    @Test
+    fun `cleanIngredientDisplayName strips leading measures and capitalizes clean name`() {
+        assertEquals("Chicken Breast", cleanIngredientDisplayName("500g Chicken Breast"))
+        assertEquals("Olive Oil", cleanIngredientDisplayName("1 tbsp Olive Oil"))
+        assertEquals("Olive Oil", cleanIngredientDisplayName("2 tblsp olive oil"))
+        assertEquals("Garlic", cleanIngredientDisplayName("2 cloves Garlic"))
+        assertEquals("Garlic", cleanIngredientDisplayName("garlic, minced"))
+        assertEquals("Onion", cleanIngredientDisplayName("2 tblsp chopped onion"))
+        assertEquals("Onion", cleanIngredientDisplayName("1 chopped onion"))
+        assertEquals("Onion", cleanIngredientDisplayName("chopped onion"))
+        assertEquals("Onion", cleanIngredientDisplayName("diced onion"))
+        assertEquals("Onion", cleanIngredientDisplayName("onion, finely chopped"))
+        assertEquals("Heavy Cream", cleanIngredientDisplayName("1/2 cup Heavy Cream"))
+        assertEquals("Fresh Rosemary", cleanIngredientDisplayName("fresh rosemary"))
+        assertEquals("Coconut Milk", cleanIngredientDisplayName("400ml coconut milk (canned)"))
+        assertEquals("Chicken Breasts", cleanIngredientDisplayName("500g boneless skinless chicken breasts"))
+        assertEquals("Cheddar Cheese", cleanIngredientDisplayName("1/2 cup shredded cheddar cheese"))
+    }
+
+    @Test
+    fun `MealDetail toPureIngredients extracts clean ingredient names without measures`() {
+        val detail = MealDetail(
+            idMeal = "53016",
+            strMeal = "Chick-Fil-A Sandwich",
+            strIngredient1 = "Chicken Breast",
+            strMeasure1 = "1",
+            strIngredient2 = "Pickle Juice",
+            strMeasure2 = "1/4 cup",
+            strIngredient3 = "Egg",
+            strMeasure3 = ""
+        )
+
+        val pure = detail.toPureIngredients()
+        assertEquals(3, pure.size)
+        assertEquals("Chicken Breast", pure[0])
+        assertEquals("Pickle Juice", pure[1])
+        assertEquals("Egg", pure[2])
+
+        val recipe = detail.toRecipe()
+        assertEquals(3, recipe.ingredients.size)
+        assertEquals("Chicken Breast", recipe.ingredients[0])
+    }
+
+    @Test
+    fun `getMissingIngredients extracts specifically missing items and excludes garnishes`() {
+        val recipe = Recipe(
+            label = "Crispy Garlic Roasted Chicken",
+            image = "",
+            url = "",
+            category = "Chicken",
+            ingredientLines = listOf(
+                "500g Chicken Breast",
+                "3 cloves Garlic",
+                "2 tblsp olive oil",
+                "1 chopped onion",
+                "Fresh Rosemary",
+                "Chopped fresh parsley for garnish"
+            )
+        )
+
+        // User owns Chicken and Garlic, but missing Rosemary, Olive Oil, and Onion
+        val owned = setOf("chicken", "garlic")
+        val missing = getMissingIngredients(recipe, owned)
+
+        assertEquals(3, missing.size)
+        assertTrue(missing.contains("Olive Oil"))
+        assertTrue(missing.contains("Onion"))
+        assertTrue(missing.contains("Fresh Rosemary"))
+        // Garnish should not be in missing list
+        assertFalse(missing.any { it.contains("parsley", ignoreCase = true) })
     }
 }
